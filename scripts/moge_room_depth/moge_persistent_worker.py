@@ -37,7 +37,7 @@ def load_model():
     return model
 
 
-def run_geometry(model, image_bytes):
+def run_geometry(model, image_bytes, *, compressed=False):
     """Run inference directly and return geometry as an in-memory NPZ payload."""
     encoded = np.frombuffer(image_bytes, dtype=np.uint8)
     image_bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
@@ -56,16 +56,19 @@ def run_geometry(model, image_bytes):
         raise RuntimeError(f"MoGe output missing required keys: {missing}")
 
     geometry = {
-        "points": output["points"].detach().float().cpu().numpy().astype(np.float32),
-        "depth": output["depth"].detach().float().cpu().numpy().astype(np.float32),
-        "valid_mask": output["mask"].detach().cpu().numpy().astype(bool),
-        "intrinsics": output["intrinsics"].detach().float().cpu().numpy().astype(np.float32),
+        "points": output["points"].detach().float().cpu().numpy(),
+        "depth": output["depth"].detach().float().cpu().numpy(),
+        "valid_mask": output["mask"].detach().cpu().numpy().astype(bool, copy=False),
+        "intrinsics": output["intrinsics"].detach().float().cpu().numpy(),
     }
     if "normal" in output:
-        geometry["normals"] = output["normal"].detach().float().cpu().numpy().astype(np.float32)
+        geometry["normals"] = output["normal"].detach().float().cpu().numpy()
 
     stream = io.BytesIO()
-    np.savez_compressed(stream, **geometry)
+    # In-process consumers need identical arrays, not a CPU-heavy DEFLATE pass.
+    # Keep compression for the subprocess's base64/stdout transport.
+    save = np.savez_compressed if compressed else np.savez
+    save(stream, **geometry)
     return stream.getvalue()
 
 
@@ -82,7 +85,7 @@ def main():
                 send_event(event="stopped", id=request_id)
                 return
             image_bytes = base64.b64decode(request["room_image_bytes"])
-            geometry_npz = run_geometry(model, image_bytes)
+            geometry_npz = run_geometry(model, image_bytes, compressed=True)
             send_event(
                 event="completed",
                 id=request_id,

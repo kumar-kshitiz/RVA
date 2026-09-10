@@ -1,6 +1,8 @@
 import os
 import modal
 
+from pipeline_runtime import optimized_pipeline
+
 APP_NAME = "room-visualizer"
 MODEL_DIR = "/models"
 
@@ -124,6 +126,11 @@ image = (
     .add_local_dir(
         "scripts",
         "/root/project/scripts",
+        copy=True,
+    )
+    .add_local_file(
+        "pipeline_runtime.py",
+        "/root/project/pipeline_runtime.py",
         copy=True,
     )
     .add_local_file(
@@ -803,6 +810,7 @@ class RoomModels:
         }
 
     @modal.method()
+    @optimized_pipeline
     def process_wallpaper(
         self,
         room_image_bytes: bytes,
@@ -818,7 +826,7 @@ class RoomModels:
 
         job_id = uuid.uuid4().hex
 
-        work_dir = Path("/tmp/room_visualizer") / job_id
+        work_dir = self._pipeline.input_dir
         work_dir.mkdir(
             parents=True,
             exist_ok=True,
@@ -918,7 +926,7 @@ class RoomModels:
             print("  exists:", room_path.exists())
             print("  type:", type(room_path))
 
-            sam_result = sam_module.segment_room(
+            sam_result = self._pipeline.segment_room(sam_module,
                 image_path=str(room_path),
                 classes=["wall"],
                 processor=self.sam3_processor,
@@ -937,7 +945,7 @@ class RoomModels:
             print()
             print("Running MoGe...")
 
-            geometry_npz = run_geometry(
+            geometry_npz = self._pipeline.geometry(
                 self.moge,
                 room_image_bytes,
             )
@@ -982,7 +990,7 @@ class RoomModels:
             print()
             print("Running wallpaper renderer...")
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(wallpaper_script),
                 run_name=f"__wallpaper_{job_id}__",
             )
@@ -1063,6 +1071,7 @@ class RoomModels:
                 os.environ["MATERIAL_IMAGE"] = old_material
 
     @modal.method()
+    @optimized_pipeline
     def process_upholstery(
         self,
         room_image_bytes: bytes,
@@ -1083,10 +1092,7 @@ class RoomModels:
         base = Path("/root/project")
         job_id = uuid.uuid4().hex
 
-        work_dir = (
-            Path("/tmp/room_visualizer")
-            / job_id
-        )
+        work_dir = self._pipeline.input_dir
 
         work_dir.mkdir(
             parents=True,
@@ -1198,7 +1204,7 @@ class RoomModels:
             )
 
             sam_result = (
-                sam_module.segment_room(
+                self._pipeline.segment_room(sam_module,
                     image_path=str(
                         room_path
                     ),
@@ -1254,7 +1260,7 @@ class RoomModels:
             print("Running MoGe...")
 
             geometry_npz = (
-                run_geometry(
+                self._pipeline.geometry(
                     self.moge,
                     room_image_bytes,
                 )
@@ -1329,7 +1335,7 @@ class RoomModels:
                 "Running upholstery renderer..."
             )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(
                     upholstery_script
                 ),
@@ -1476,6 +1482,7 @@ class RoomModels:
                 ] = old_material
 
     @modal.method()
+    @optimized_pipeline
     def process_curtains(
         self,
         room_image_bytes: bytes,
@@ -1493,10 +1500,7 @@ class RoomModels:
         base = Path("/root/project")
         job_id = uuid.uuid4().hex
 
-        work_dir = (
-            Path("/tmp/room_visualizer")
-            / job_id
-        )
+        work_dir = self._pipeline.input_dir
 
         work_dir.mkdir(
             parents=True,
@@ -1608,7 +1612,7 @@ class RoomModels:
             )
 
             sam_result = (
-                sam_module.segment_room(
+                self._pipeline.segment_room(sam_module,
                     image_path=str(
                         room_path
                     ),
@@ -1674,7 +1678,7 @@ class RoomModels:
                 "Running curtain renderer..."
             )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(
                     curtain_script
                 ),
@@ -1816,6 +1820,7 @@ class RoomModels:
                 ] = old_material
 
     @modal.method()
+    @optimized_pipeline
     def process_carpet(
         self,
         room_image_bytes: bytes,
@@ -1834,10 +1839,7 @@ class RoomModels:
         base = Path("/root/project")
         job_id = uuid.uuid4().hex
 
-        work_dir = (
-            Path("/tmp/room_visualizer")
-            / job_id
-        )
+        work_dir = self._pipeline.input_dir
 
         work_dir.mkdir(
             parents=True,
@@ -1972,7 +1974,7 @@ class RoomModels:
             )
 
             sam_result = (
-                sam_module.segment_room(
+                self._pipeline.segment_room(sam_module,
                     image_path=str(
                         room_path
                     ),
@@ -2045,7 +2047,7 @@ class RoomModels:
             print("Running MoGe...")
 
             geometry_npz = (
-                run_geometry(
+                self._pipeline.geometry(
                     self.moge,
                     room_image_bytes,
                 )
@@ -2094,7 +2096,7 @@ class RoomModels:
                 "Calculating floor plane..."
             )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(
                     floor_plane_script
                 ),
@@ -2144,7 +2146,7 @@ class RoomModels:
                 "Running carpet renderer..."
             )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(
                     carpet_script
                 ),
@@ -2290,6 +2292,7 @@ class RoomModels:
                 ] = old_material
 
     @modal.method()
+    @optimized_pipeline
     def process_window_blind(
         self,
         room_image_bytes: bytes,
@@ -2308,10 +2311,7 @@ class RoomModels:
         base = Path("/root/project")
         job_id = uuid.uuid4().hex
 
-        work_dir = (
-            Path("/tmp/room_visualizer")
-            / job_id
-        )
+        work_dir = self._pipeline.input_dir
 
         work_dir.mkdir(
             parents=True,
@@ -2432,17 +2432,18 @@ class RoomModels:
 
             print()
             print(
-                "Running SAM3 for window + curtain..."
+                "Running SAM3 for window + curtain + plant..."
             )
 
             sam_result = (
-                sam_module.segment_room(
+                self._pipeline.segment_room(sam_module,
                     image_path=str(
                         room_path
                     ),
                     classes=[
                         "window",
                         "curtain",
+                        "plant",
                     ],
                     processor=(
                         self.sam3_processor
@@ -2481,7 +2482,7 @@ class RoomModels:
             print("Running MoGe...")
 
             geometry_npz = (
-                run_geometry(
+                self._pipeline.geometry(
                     self.moge,
                     room_image_bytes,
                 )
@@ -2531,7 +2532,7 @@ class RoomModels:
                 "Creating master blind pattern..."
             )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(pattern_script),
                 run_name=(
                     f"__blind_pattern_{job_id}__"
@@ -2599,7 +2600,7 @@ class RoomModels:
                 mapping_script,
             )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(mapping_script),
                 run_name=(
                     f"__blind_mapping_{job_id}__"
@@ -2751,6 +2752,7 @@ class RoomModels:
                 ] = old_material
 
     @modal.method()
+    @optimized_pipeline
     def process_flooring(
         self,
         room_image_bytes: bytes,
@@ -2769,10 +2771,7 @@ class RoomModels:
         base = Path("/root/project")
         job_id = uuid.uuid4().hex
 
-        work_dir = (
-            Path("/tmp/room_visualizer")
-            / job_id
-        )
+        work_dir = self._pipeline.input_dir
 
         work_dir.mkdir(
             parents=True,
@@ -2918,7 +2917,7 @@ class RoomModels:
             )
 
             room_sam_result = (
-                sam_module.segment_room(
+                self._pipeline.segment_room(sam_module,
                     image_path=str(
                         room_path
                     ),
@@ -2967,7 +2966,7 @@ class RoomModels:
             )
 
             geometry_npz = (
-                run_geometry(
+                self._pipeline.geometry(
                     self.moge,
                     room_image_bytes,
                 )
@@ -3017,7 +3016,7 @@ class RoomModels:
                     f"{floor_plane_script}"
                 )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(
                     floor_plane_script
                 ),
@@ -3079,7 +3078,7 @@ class RoomModels:
             )
 
             material_sam_result = (
-                sam_module.segment_material(
+                self._pipeline.segment_material(sam_module,
                     image_path=str(
                         material_path
                     ),
@@ -3131,7 +3130,7 @@ class RoomModels:
                     f"{piece_script}"
                 )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(piece_script),
                 run_name=(
                     f"__floor_piece_"
@@ -3180,7 +3179,7 @@ class RoomModels:
                     f"{layout_script}"
                 )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(layout_script),
                 run_name=(
                     f"__floor_layout_"
@@ -3229,7 +3228,7 @@ class RoomModels:
                     f"{texture_script}"
                 )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(texture_script),
                 run_name=(
                     f"__floor_texture_"
@@ -3278,7 +3277,7 @@ class RoomModels:
                     f"{render_script}"
                 )
 
-            runpy.run_path(
+            self._pipeline.run_script(
                 str(render_script),
                 run_name=(
                     f"__floor_render_"
@@ -3587,6 +3586,10 @@ def test_wallpaper(
     label="visualize",
 )
 def visualize(data: dict):
+    return _visualize(data)
+
+
+def _visualize(data: dict):
     from fastapi import HTTPException
 
     product_id = data.get("productId")
@@ -3623,8 +3626,9 @@ def visualize(data: dict):
         "curtain": "curtains",
         "curtains": "curtains",
 
-        "carpet": "carpet",
-        "rug": "carpet",
+        "carpet": "carpet_&_rugs",
+        "rug": "carpet_&_rugs",
+        "carpet_and_rugs": "carpet_&_rugs",
 
         "window_blind": "window_blind",
         "window_blinds": "window_blind",
@@ -3684,19 +3688,16 @@ def visualize(data: dict):
         # DOWNLOAD INPUT IMAGES
         # --------------------------------------------------------
 
-        material_bytes = (
-            download_image_bytes(
-                image_url,
-                "imageUrl",
-            )
-        )
+        from concurrent.futures import ThreadPoolExecutor
+        import time
 
-        room_bytes = (
-            download_image_bytes(
-                room_image_url,
-                "room_image_url",
-            )
-        )
+        request_started = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=2) as downloads:
+            material_future = downloads.submit(download_image_bytes, image_url, "imageUrl")
+            room_future = downloads.submit(download_image_bytes, room_image_url, "room_image_url")
+            material_bytes = material_future.result()
+            room_bytes = room_future.result()
+        download_seconds = time.perf_counter() - request_started
 
         # --------------------------------------------------------
         # ROUTE TO CORRECT PIPELINE
@@ -3784,6 +3785,9 @@ def visualize(data: dict):
         # --------------------------------------------------------
 
         return {
+            "stage_seconds": {"download": round(download_seconds, 4), **result.get("stage_seconds", {})},
+            "cache_hits": result.get("cache_hits", []),
+            "total_seconds": round(time.perf_counter() - request_started, 3),
             "message": "workflow completed",
             "status": result.get(
                 "status",
@@ -4134,3 +4138,40 @@ def test_flooring(
     print("=" * 74)
 
     print(result)
+
+
+# Short HTTP requests keep the studio responsive during long GPU runs.
+@app.function(image=image, timeout=1800)
+def render_job(data: dict):
+    try:
+        return _visualize(data)
+    except Exception:
+        import logging
+        logging.exception("Studio render failed")
+        return {"status": "failed", "error": "This room could not be rendered. Try a clear photo with the selected surface visible."}
+
+
+@app.function(image=image)
+@modal.fastapi_endpoint(method="POST", label="visualize-start")
+def visualize_start(data: dict):
+    from fastapi import HTTPException
+    if not all(data.get(key) for key in ("category", "imageUrl", "room_image_url")):
+        raise HTTPException(400, "category, imageUrl and room_image_url are required")
+    call = render_job.spawn(data)
+    return {"call_id": call.object_id, "status": "queued"}
+
+
+@app.function(image=image)
+@modal.fastapi_endpoint(method="GET", label="visualize-status")
+def visualize_status(call_id: str):
+    import re
+    from fastapi import HTTPException
+    from fastapi.responses import JSONResponse
+    if not re.fullmatch(r"fc-[A-Za-z0-9_-]{1,150}", call_id):
+        raise HTTPException(400, "Invalid call ID")
+    try:
+        return modal.FunctionCall.from_id(call_id).get(timeout=0)
+    except TimeoutError:
+        return JSONResponse({"status": "running", "call_id": call_id}, status_code=202)
+    except Exception:
+        return JSONResponse({"status": "failed", "error": "The render is unavailable or has expired. Please try again."}, status_code=200)

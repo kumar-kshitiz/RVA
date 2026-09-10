@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlparse
@@ -23,6 +24,7 @@ from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 
 from in_memory_workspace import InMemoryWorkspace
+from pipeline_runtime import PipelineRuntime, ROOM_CLASSES
 
 load_dotenv()
 
@@ -79,8 +81,12 @@ WORKFLOWS = {
     "upholstery": ROOM_PREPROCESSING + [
         "scripts/upholstery/04c_sofa_material.py"
     ],
-    "carpet": ROOM_PREPROCESSING + ["scripts/carpet/04d_carpet_material.py"],
-    "curtains": ROOM_PREPROCESSING + [
+    "carpet": ROOM_PREPROCESSING + [
+        "scripts/flooring/03_floor_plane.py",
+        "scripts/carpet/04d_carpet_material.py",
+    ],
+    "curtains": [
+        SAM3_ROOM_SCRIPT,
         "scripts/curtains/04e_curtains_material.py"
     ],
     "flooring": ROOM_PREPROCESSING + [
@@ -107,6 +113,7 @@ JOB_STORE = {}
 JOB_ARTIFACTS = {}
 JOB_LOCK = threading.Lock()
 WORKFLOW_RUN_LOCK = threading.Lock()
+PIPELINE = PipelineRuntime(BASE_DIR)
 
 class PersistentMogeWorker:
     def __init__(self):
@@ -219,7 +226,11 @@ def create_job(
     requested_at_monotonic=None,
 ):
     job_id = str(uuid.uuid4())
+    artifacts = InMemoryWorkspace(BASE_DIR)
+    artifacts.room_bytes = Path(room_image_path).read_bytes()
+    artifacts.material_bytes = Path(material_path).read_bytes()
     with JOB_LOCK:
+        JOB_ARTIFACTS[job_id] = artifacts
         JOB_STORE[job_id] = {
             "id": job_id,
             "category": category,
@@ -374,7 +385,7 @@ def run_workflow(job_id):
         artifacts = JOB_ARTIFACTS[job_id]
 
     try:
-        with artifacts:
+        with PIPELINE.session(artifacts.room_bytes, artifacts.material_bytes, workspace=artifacts):
             room_image_path = artifacts.add_input("room.png", artifacts.room_bytes)
             material_image_path = artifacts.add_input("material.png", artifacts.material_bytes)
             previous_environment = {
@@ -391,20 +402,26 @@ def run_workflow(job_id):
                         if script_name in {SAM3_ROOM_SCRIPT, SAM3_MATERIAL_SCRIPT}:
                             engine = get_sam3_engine()
                             if script_name == SAM3_ROOM_SCRIPT:
-                                engine.segment_room(room_image_path)
+                                PIPELINE.segment_room(
+                                    engine, room_image_path, classes=ROOM_CLASSES[job["category"]]
+                                )
                             else:
-                                engine.segment_material(
+                                PIPELINE.segment_material(
+                                    engine,
                                     material_image_path,
                                     BASE_DIR / "output" / "06b_sam3_material_test",
                                 )
                         elif script_name == MOGE_SCRIPT:
-                            geometry_npz = MOGE_WORKER.estimate(artifacts.room_bytes)
+                            geometry_npz = PIPELINE.geometry(
+                                MOGE_WORKER, artifacts.room_bytes,
+                                infer=lambda: MOGE_WORKER.estimate(artifacts.room_bytes),
+                            )
                             artifacts.write_bytes(
                                 BASE_DIR / "output" / "02_moge" / "geometry.npz",
                                 geometry_npz,
                             )
                         else:
-                            runpy.run_path(str(script_path), run_name=f"__pipeline_{job_id}__")
+                            PIPELINE.run_script(script_path, run_name=f"__pipeline_{job_id}__")
                     except Exception:
                         with JOB_LOCK:
                             JOB_STORE[job_id]["failed_script"] = script_name
@@ -420,6 +437,9 @@ def run_workflow(job_id):
                 if not artifacts.exists(result_path):
                     raise FileNotFoundError(f"Final render not produced: {result_path}")
                 final_bytes = artifacts.read_bytes(result_path)
+                with JOB_LOCK:
+                    job["stage_seconds"] = dict(PIPELINE.timings)
+                    job["cache_hits"] = list(PIPELINE.cache_hits)
             finally:
                 for name, value in previous_environment.items():
                     if value is None:
@@ -525,6 +545,19 @@ def download_room_image(room_image_url, product_id=None):
     )
 
 
+def download_input_images(image_url, room_image_url, product_id):
+    with ThreadPoolExecutor(max_workers=2) as downloads:
+        material = downloads.submit(download_material_image, image_url, product_id)
+        room = downloads.submit(download_room_image, room_image_url, product_id)
+    try:
+        return material.result(), room.result()
+    except Exception:
+        for completed in (material, room):
+            if completed.exception() is None:
+                completed.result().unlink(missing_ok=True)
+        raise
+
+
 @APP.route("/visualize", methods=["GET", "POST", "OPTIONS"])
 def get_product_id():
     if request.method == "OPTIONS":
@@ -570,22 +603,15 @@ def get_product_id():
         ), 400
 
     try:
-        material_path = download_material_image(image_url, product_id)
+        material_path, room_image_path = download_input_images(image_url, room_image_url, product_id)
     except ValueError as exc:
-        print(f"Rejected /visualize request: material download failed: {exc}")
+        print(f"Rejected /visualize request: image download failed: {exc}")
         return jsonify({"error": str(exc)}), 400
 
-    room_image_path = cached_room_path(room_image_url)
-    room_image_reused = room_image_path is not None
-    if room_image_path is None:
-        try:
-            room_image_path = download_room_image(room_image_url, product_id)
-        except ValueError as exc:
-            material_path.unlink(missing_ok=True)
-            print(f"Rejected /visualize request: room download failed: {exc}")
-            return jsonify({"error": str(exc)}), 400
-
-    room_image_hash = file_sha256(room_image_path)
+    # Reuse preprocessing by downloaded content, so a changed image at the
+    # same URL never inherits another room's masks or geometry.
+    room_image_reused = False
+    room_image_hash = bytes_sha256(room_image_path.read_bytes())
 
     job_id = create_job(
         category,
@@ -630,6 +656,8 @@ def get_product_id():
             result_path = job["result_path"]
             upload_error = job["upload_error"]
             elapsed_seconds = job["elapsed_seconds"]
+            stage_seconds = dict(job.get("stage_seconds", {}))
+            cache_hits = list(job.get("cache_hits", []))
 
         if status_value == "uploaded":
             response_data.update(
@@ -639,6 +667,8 @@ def get_product_id():
                     "result_path": result_path,
                     "cloudinary_url": cloudinary_url,
                     "elapsed_seconds": elapsed_seconds,
+                    "stage_seconds": stage_seconds,
+                    "cache_hits": cache_hits,
                 }
             )
             return jsonify(response_data), 200

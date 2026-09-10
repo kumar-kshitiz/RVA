@@ -7,6 +7,9 @@ import random
 import cv2
 import numpy as np
 
+# Diagnostics never feed the final room compositor.
+SAVE_PIPELINE_DEBUG = os.getenv("PIPELINE_SAVE_DEBUG", "1") == "1"
+
 
 # ============================================================
 # PATHS
@@ -2183,60 +2186,66 @@ cv2.imwrite(
 # the whole result. This guarantees that the magenta boundaries
 # remain the true periodic boundaries after orientation changes.
 
-base_repeat_preview = make_repeat_preview(
-    base_layout_image
-)
+if SAVE_PIPELINE_DEBUG:
+    base_repeat_preview = make_repeat_preview(
+        base_layout_image
+    )
 
-repeat_preview = orient_final_image(
-    base_repeat_preview,
-    material_orientation,
-)
+if SAVE_PIPELINE_DEBUG:
+    repeat_preview = orient_final_image(
+        base_repeat_preview,
+        material_orientation,
+    )
 
 preview_path = (
     OUTPUT_DIR
     / "02_repeat_preview_2x2.png"
 )
 
-cv2.imwrite(
-    str(
-        preview_path
-    ),
-    repeat_preview,
-    [
-        cv2.IMWRITE_PNG_COMPRESSION,
-        2,
-    ],
-)
+if SAVE_PIPELINE_DEBUG:
+    cv2.imwrite(
+        str(
+            preview_path
+        ),
+        repeat_preview,
+        [
+            cv2.IMWRITE_PNG_COMPRESSION,
+            2,
+        ],
+    )
 
 
 # ============================================================
 # SAVE DEBUG PREVIEW WITH SUPERTILE BOUNDARIES
 # ============================================================
 
-base_repeat_debug = make_repeat_debug(
-    base_repeat_preview
-)
+if SAVE_PIPELINE_DEBUG:
+    base_repeat_debug = make_repeat_debug(
+        base_repeat_preview
+    )
 
-repeat_debug = orient_final_image(
-    base_repeat_debug,
-    material_orientation,
-)
+if SAVE_PIPELINE_DEBUG:
+    repeat_debug = orient_final_image(
+        base_repeat_debug,
+        material_orientation,
+    )
 
 debug_path = (
     OUTPUT_DIR
     / "03_repeat_debug_boundaries.jpg"
 )
 
-cv2.imwrite(
-    str(
-        debug_path
-    ),
-    repeat_debug,
-    [
-        cv2.IMWRITE_JPEG_QUALITY,
-        JPEG_QUALITY,
-    ],
-)
+if SAVE_PIPELINE_DEBUG:
+    cv2.imwrite(
+        str(
+            debug_path
+        ),
+        repeat_debug,
+        [
+            cv2.IMWRITE_JPEG_QUALITY,
+            JPEG_QUALITY,
+        ],
+    )
 
 
 # ============================================================

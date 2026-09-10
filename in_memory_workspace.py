@@ -18,18 +18,40 @@ import cv2
 import numpy as np
 
 
+class DeferredPNG:
+    """Keep lossless intermediates as pixels until a byte consumer needs them."""
+
+    def __init__(self, image, params):
+        self.image = (image[..., 0] if image.ndim == 3 and image.shape[2] == 1 else image).copy()
+        self.image.flags.writeable = False
+        self.params = list(params)
+
+    @property
+    def nbytes(self):
+        return self.image.nbytes
+
+    def encode(self):
+        ok, encoded = cv2.imencode(".png", self.image, self.params)
+        if not ok:
+            raise RuntimeError("Could not encode pipeline PNG")
+        return encoded.tobytes()
+
+
 class InMemoryWorkspace(AbstractContextManager):
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, defer_png=True):
         self.root = Path(root).resolve()
         self.output_root = (self.root / "output").resolve()
         self.input_root = (self.root / ".memory-inputs").resolve()
-        self.files: dict[Path, bytes] = {}
+        self.files: dict[Path, bytes | DeferredPNG] = {}
+        self.defer_png = defer_png
         self._originals = {}
 
     def _path(self, value) -> Path:
         return Path(value).expanduser().resolve()
 
     def owns(self, value) -> bool:
+        if not isinstance(value, (str, os.PathLike)):
+            return False
         path = self._path(value)
         return path == self.output_root or self.output_root in path.parents or path == self.input_root or self.input_root in path.parents
 
@@ -39,7 +61,8 @@ class InMemoryWorkspace(AbstractContextManager):
         return path
 
     def read_bytes(self, path) -> bytes:
-        return self.files[self._path(path)]
+        value = self.files[self._path(path)]
+        return value.encode() if isinstance(value, DeferredPNG) else value
 
     def write_bytes(self, path, payload: bytes) -> None:
         self.files[self._path(path)] = bytes(payload)
@@ -64,11 +87,11 @@ class InMemoryWorkspace(AbstractContextManager):
         if not writing:
             if path not in self.files:
                 raise FileNotFoundError(path)
-            stream = io.BytesIO(self.files[path])
+            stream = io.BytesIO(self.read_bytes(path))
             return stream if binary else io.TextIOWrapper(stream, encoding=kwargs.get("encoding", "utf-8"))
 
         workspace = self
-        initial = self.files.get(path, b"") if "a" in mode else b""
+        initial = self.read_bytes(path) if "a" in mode and path in self.files else b""
 
         class PersistingBytesIO(io.BytesIO):
             def close(self_inner):
@@ -98,6 +121,7 @@ class InMemoryWorkspace(AbstractContextManager):
             "imwrite": cv2.imwrite,
             "np_load": np.load,
             "np_savez_compressed": np.savez_compressed,
+            "np_savez": np.savez,
         }
         workspace = self
 
@@ -121,6 +145,22 @@ class InMemoryWorkspace(AbstractContextManager):
             # rely on that to treat optional SAM3 masks as absent.
             if payload is None:
                 return None
+            if isinstance(payload, DeferredPNG):
+                pixels = payload.image
+                if flags == cv2.IMREAD_UNCHANGED:
+                    return pixels.copy()
+                if pixels.dtype == np.uint8:
+                    if flags == cv2.IMREAD_GRAYSCALE and pixels.ndim == 2:
+                        return pixels.copy()
+                    if flags == cv2.IMREAD_COLOR:
+                        if pixels.ndim == 2:
+                            return cv2.cvtColor(pixels, cv2.COLOR_GRAY2BGR)
+                        if pixels.shape[2] == 3:
+                            return pixels.copy()
+                        if pixels.shape[2] == 4:
+                            return cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
+                # Let the codec handle other conversions exactly as before.
+                payload = payload.encode()
             data = np.frombuffer(payload, dtype=np.uint8)
             return cv2.imdecode(data, flags)
 
@@ -128,6 +168,12 @@ class InMemoryWorkspace(AbstractContextManager):
             if not workspace.owns(path):
                 return workspace._originals["imwrite"](str(path), image, params or [])
             extension = workspace._path(path).suffix or ".png"
+            lossless_params = {cv2.IMWRITE_PNG_COMPRESSION, cv2.IMWRITE_PNG_STRATEGY}
+            if (workspace.defer_png and extension.lower() == ".png"
+                    and image.dtype in (np.uint8, np.uint16)
+                    and set((params or [])[::2]) <= lossless_params):
+                workspace.files[workspace._path(path)] = DeferredPNG(image, params or [])
+                return True
             ok, encoded = cv2.imencode(extension, image, params or [])
             if ok:
                 workspace.write_bytes(path, encoded.tobytes())
@@ -138,19 +184,25 @@ class InMemoryWorkspace(AbstractContextManager):
                 return workspace._originals["np_load"](io.BytesIO(workspace.read_bytes(file)), *a, **k)
             return workspace._originals["np_load"](file, *a, **k)
 
-        def savez_compressed(file, *a, **k):
+        def savez(file, *a, **k):
             if workspace.owns(file):
                 stream = io.BytesIO()
-                np.savez_compressed = workspace._originals["np_savez_compressed"]
-                np.savez_compressed(stream, *a, **k)
+                # Local intermediates need no DEFLATE pass; arrays are identical.
+                workspace._originals["np_savez"](stream, *a, **k)
                 workspace.write_bytes(file, stream.getvalue())
                 return
+            return workspace._originals["np_savez"](file, *a, **k)
+
+        def savez_compressed(file, *a, **k):
+            if workspace.owns(file):
+                return savez(file, *a, **k)
             return workspace._originals["np_savez_compressed"](file, *a, **k)
 
         cv2.imread = imread
         cv2.imwrite = imwrite
         np.load = np_load
         np.savez_compressed = savez_compressed
+        np.savez = savez
         return self
 
     def __exit__(self, exc_type, exc, traceback):
@@ -169,3 +221,4 @@ class InMemoryWorkspace(AbstractContextManager):
         cv2.imwrite = self._originals["imwrite"]
         np.load = self._originals["np_load"]
         np.savez_compressed = self._originals["np_savez_compressed"]
+        np.savez = self._originals["np_savez"]

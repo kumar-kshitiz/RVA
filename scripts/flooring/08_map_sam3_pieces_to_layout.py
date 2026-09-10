@@ -7,6 +7,9 @@ import random
 import cv2
 import numpy as np
 
+# Diagnostics never feed the final room compositor.
+SAVE_PIPELINE_DEBUG = os.getenv("PIPELINE_SAVE_DEBUG", "1") == "1"
+
 
 # ============================================================
 # PATHS
@@ -3019,22 +3022,23 @@ if installation_type == "straight":
             render_cache,
     )
 
-    canonical_debug = draw_assignment_debug(
-        canonical_tile=
-            canonical_tile,
+    if SAVE_PIPELINE_DEBUG:
+        canonical_debug = draw_assignment_debug(
+            canonical_tile=
+                canonical_tile,
 
-        row_sequences=
-            row_sequences,
+            row_sequences=
+                row_sequences,
 
-        boards=
-            boards,
+            boards=
+                boards,
 
-        assignment_by_board=
-            assignment_by_board,
+            assignment_by_board=
+                assignment_by_board,
 
-        piece_library=
-            piece_library,
-    )
+            piece_library=
+                piece_library,
+        )
 
     assignment_mode_metadata = {
         "type":
@@ -3193,19 +3197,20 @@ elif installation_type == "herringbone":
             render_cache,
     )
 
-    canonical_debug = draw_herringbone_assignment_debug(
-        canonical_tile=
-            canonical_tile,
+    if SAVE_PIPELINE_DEBUG:
+        canonical_debug = draw_herringbone_assignment_debug(
+            canonical_tile=
+                canonical_tile,
 
-        boards=
-            boards,
+            boards=
+                boards,
 
-        assignment_by_board=
-            assignment_by_board,
+            assignment_by_board=
+                assignment_by_board,
 
-        piece_library=
-            piece_library,
-    )
+            piece_library=
+                piece_library,
+        )
 
     assignment_mode_metadata = {
         "type":
@@ -3289,40 +3294,45 @@ textured_tile = orient_image(
     output_rotation,
 )
 
-assignment_debug = orient_image(
-    canonical_debug,
-    output_rotation,
-)
+if SAVE_PIPELINE_DEBUG:
+    assignment_debug = orient_image(
+        canonical_debug,
+        output_rotation,
+    )
 
 
 # ------------------------------------------------------------
 # Repeat/debug
 # ------------------------------------------------------------
 
-canonical_repeat_preview = make_repeat_preview(
-    canonical_tile
-)
+if SAVE_PIPELINE_DEBUG:
+    canonical_repeat_preview = make_repeat_preview(
+        canonical_tile
+    )
 
-canonical_repeat_debug = make_repeat_debug(
-    repeat_preview=
+if SAVE_PIPELINE_DEBUG:
+    canonical_repeat_debug = make_repeat_debug(
+        repeat_preview=
+            canonical_repeat_preview,
+
+        canonical_tile_width=
+            canonical_width,
+
+        canonical_tile_height=
+            canonical_height,
+    )
+
+if SAVE_PIPELINE_DEBUG:
+    repeat_preview = orient_image(
         canonical_repeat_preview,
+        output_rotation,
+    )
 
-    canonical_tile_width=
-        canonical_width,
-
-    canonical_tile_height=
-        canonical_height,
-)
-
-repeat_preview = orient_image(
-    canonical_repeat_preview,
-    output_rotation,
-)
-
-repeat_debug = orient_image(
-    canonical_repeat_debug,
-    output_rotation,
-)
+if SAVE_PIPELINE_DEBUG:
+    repeat_debug = orient_image(
+        canonical_repeat_debug,
+        output_rotation,
+    )
 
 
 # ------------------------------------------------------------
@@ -3361,38 +3371,41 @@ cv2.imwrite(
     ],
 )
 
-cv2.imwrite(
-    str(
-        assignment_debug_path
-    ),
-    assignment_debug,
-    [
-        cv2.IMWRITE_JPEG_QUALITY,
-        JPEG_QUALITY,
-    ],
-)
+if SAVE_PIPELINE_DEBUG:
+    cv2.imwrite(
+        str(
+            assignment_debug_path
+        ),
+        assignment_debug,
+        [
+            cv2.IMWRITE_JPEG_QUALITY,
+            JPEG_QUALITY,
+        ],
+    )
 
-cv2.imwrite(
-    str(
-        repeat_preview_path
-    ),
-    repeat_preview,
-    [
-        cv2.IMWRITE_JPEG_QUALITY,
-        JPEG_QUALITY,
-    ],
-)
+if SAVE_PIPELINE_DEBUG:
+    cv2.imwrite(
+        str(
+            repeat_preview_path
+        ),
+        repeat_preview,
+        [
+            cv2.IMWRITE_JPEG_QUALITY,
+            JPEG_QUALITY,
+        ],
+    )
 
-cv2.imwrite(
-    str(
-        repeat_debug_path
-    ),
-    repeat_debug,
-    [
-        cv2.IMWRITE_JPEG_QUALITY,
-        JPEG_QUALITY,
-    ],
-)
+if SAVE_PIPELINE_DEBUG:
+    cv2.imwrite(
+        str(
+            repeat_debug_path
+        ),
+        repeat_debug,
+        [
+            cv2.IMWRITE_JPEG_QUALITY,
+            JPEG_QUALITY,
+        ],
+    )
 
 
 # ------------------------------------------------------------

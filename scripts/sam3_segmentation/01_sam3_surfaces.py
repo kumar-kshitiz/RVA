@@ -69,6 +69,7 @@ OUTPUT_DIR = Path(
 PROMPTS = {
     "carpet": "carpet",
     "curtain": "curtain",
+    "plant": "plant",
     "floor": "floor",
     "sofa": "sofa",
     "wall": "wall",
@@ -650,12 +651,13 @@ def segment_material(
         union_path = prompt_dir / "union.png"
         overlay_path = prompt_dir / "overlay.jpg"
         save_mask(union_path, union_mask)
-        overlay = create_overlay(image_rgb, union_mask)
-        cv2.imwrite(
-            str(overlay_path),
-            cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR),
-            [cv2.IMWRITE_JPEG_QUALITY, 96],
-        )
+        if SAVE_OVERLAYS:
+            overlay = create_overlay(image_rgb, union_mask)
+            cv2.imwrite(
+                str(overlay_path),
+                cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR),
+                [cv2.IMWRITE_JPEG_QUALITY, 96],
+            )
         prompt_summary = {
             "prompt": prompt,
             "raw_detection_count": int(len(masks)),

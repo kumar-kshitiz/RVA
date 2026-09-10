@@ -212,10 +212,10 @@ QUAD_OUTSIDE_RIGHT = 0.025
 QUAD_OUTSIDE_TOP = 0.035
 QUAD_OUTSIDE_BOTTOM = 0.025
 
-# Angle/perspective mapping is done by a homography to the exact
-# physical-window quad. MoGe is still used to fit/validate the 3D
-# window plane, measure the physical window, and drive lighting.
-USE_MASK_QUAD_FOR_FINAL_PERSPECTIVE = True
+# Use the fitted 3D plane only when its support and projected window
+# agree with the detected frame. Glass depth can be unreliable.
+MIN_PLANE_INLIER_RATIO = 0.65
+MAX_PLANE_CORNER_ERROR_RATIO = 0.12
 
 
 # ============================================================
@@ -823,8 +823,10 @@ def discover_window_masks(
 
             return windows
 
+        raise RuntimeError("No usable windows in final SAM3 window union.")
+
     # --------------------------------------------------------
-    # Fallback ONLY if final union.png does not exist / is empty.
+    # Fallback ONLY if final union.png does not exist.
     # --------------------------------------------------------
 
     paths = sorted(
@@ -1105,64 +1107,109 @@ def window_quad_from_mask(
     )
 
 
-def quad_point(
-    quad,
-    s,
-    t,
-):
+def window_quad_from_frame(room, window_mask, initial_quad):
+    """Use four independently supported image edges to recover a clipped frame.
+
+    The segmentation locates the window; it may lose a corner behind a plant
+    or truncate the sill. Interior mullions are rejected because they cut
+    through the accepted window pixels. No correction is made unless all four
+    sides have substantial straight-edge support near the detected boundary.
     """
-    Bilinear point inside a perspective quad.
+    quad = np.asarray(initial_quad, dtype=np.float64)
+    center = quad.mean(axis=0)
+    x0, y0, x1, y1 = mask_bbox(window_mask)
+    span = min(x1 - x0, y1 - y0)
+    pad = max(8, int(span * .25))
+    h, w = window_mask.shape
+    rx0, ry0 = max(0, x0-pad), max(0, y0-pad)
+    rx1, ry1 = min(w, x1+pad), min(h, y1+pad)
+    gray = cv2.cvtColor(room[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 40, 120)
+    edge_distance = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
+    segments = cv2.HoughLinesP(edges, 1, np.pi / 720, threshold=max(15, int(span * .15)),
+                               minLineLength=max(15, int(span * .3)), maxLineGap=6)
+    if segments is None:
+        return initial_quad, False
+    segments = segments.reshape(-1, 2, 2).astype(float)
+    segments += (rx0, ry0)
+    ys, xs = np.where(window_mask)
+    stride = max(1, len(xs) // 4000)
+    samples = np.column_stack((xs[::stride], ys[::stride]))
+    lines = []
+    for index in range(4):
+        a, b = quad[index], quad[(index + 1) % 4]
+        direction = b - a
+        length = np.linalg.norm(direction)
+        direction /= length
+        midpoint = (a + b) / 2
+        normal = np.array([-direction[1], direction[0]])
+        if np.dot(normal, center - midpoint) < 0:
+            normal *= -1
+        best = None
+        for p, q in segments:
+            vector = q - p
+            support = np.linalg.norm(vector)
+            if support < length * .15:
+                continue
+            vector /= support
+            if abs(np.dot(vector, direction)) < np.cos(np.deg2rad(18)):
+                continue
+            n = np.array([-vector[1], vector[0]])
+            if np.dot(n, normal) < 0:
+                n *= -1
+            d = -np.dot(n, p)
+            # Candidate must enclose the window and remain near this side.
+            if np.mean(samples @ n + d < -2.5) > .03:
+                continue
+            offset = float(np.dot(n, midpoint) + d)
+            if offset < -3 or offset > span * .25:
+                continue
+            # Combine collinear edge fragments across mullion intersections.
+            # A single Hough segment need not span the entire frame side.
+            probe = np.linspace(a, b, max(20, int(length)))
+            probe -= (probe @ n + d)[:, None] * n
+            px = np.rint(probe[:, 0] - rx0).astype(int)
+            py = np.rint(probe[:, 1] - ry0).astype(int)
+            valid = (px >= 0) & (px < rx1-rx0) & (py >= 0) & (py < ry1-ry0)
+            support_fraction = np.count_nonzero(
+                edge_distance[py[valid], px[valid]] <= 2
+            ) / len(probe)
+            if support_fraction < .65:
+                continue
+            # Prefer the nearest enclosing frame edge, with a small bonus for
+            # long support. This avoids snapping to outer trim or wall seams.
+            score = abs(offset) / span + .04 * (1 - support_fraction)
+            if best is None or score < best[0]:
+                best = (score, np.array([n[0], n[1], d]))
+        if best is None:
+            return initial_quad, False
+        lines.append(best[1])
+    corners = []
+    for index in range(4):
+        corner = np.cross(lines[index - 1], lines[index])
+        if abs(corner[2]) < 1e-6:
+            return initial_quad, False
+        corners.append(corner[:2] / corner[2])
+    recovered = np.asarray(corners, dtype=np.float32)
+    if not np.isfinite(recovered).all() or not cv2.isContourConvex(recovered):
+        return initial_quad, False
+    area_ratio = polygon_area(recovered) / max(polygon_area(initial_quad), 1)
+    if not .9 <= area_ratio <= 1.5:
+        return initial_quad, False
+    if np.max(np.linalg.norm(recovered - quad, axis=1)) > span * .4:
+        return initial_quad, False
+    if (recovered[:, 0].min() < 0 or recovered[:, 0].max() >= w
+            or recovered[:, 1].min() < 0 or recovered[:, 1].max() >= h):
+        return initial_quad, False
+    return recovered, True
 
-    s:
-        0 left  -> 1 right
 
-    t:
-        0 top   -> 1 bottom
-    """
-
-    tl, tr, br, bl = quad
-
-    top = (
-        tl
-        *
-        (
-            1.0
-            -
-            s
-        )
-        +
-        tr
-        *
-        s
-    )
-
-    bottom = (
-        bl
-        *
-        (
-            1.0
-            -
-            s
-        )
-        +
-        br
-        *
-        s
-    )
-
-    return (
-        top
-        *
-        (
-            1.0
-            -
-            t
-        )
-        +
-        bottom
-        *
-        t
-    )
+def quad_point(quad, s, t):
+    """Project window-local coordinates, preserving perspective for mount/drop."""
+    unit = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+    transform = cv2.getPerspectiveTransform(unit, np.asarray(quad, dtype=np.float32))
+    point = np.array([[[s, t]]], dtype=np.float32)
+    return cv2.perspectiveTransform(point, transform)[0, 0]
 
 
 def build_blind_quad(
@@ -2080,12 +2127,12 @@ def robust_plane_ransac(
         "origin":
             center,
 
-        "inlier_count":
-            int(
-                len(
-                    working
-                )
-            ),
+        "inlier_count": int(np.count_nonzero(
+            np.abs(points @ normal + d) <= PLANE_REFINE_THRESHOLD_M
+        )),
+        "inlier_ratio": float(np.mean(
+            np.abs(points @ normal + d) <= PLANE_REFINE_THRESHOLD_M
+        )),
     }
 
 
@@ -2566,6 +2613,129 @@ def build_blind_rect(
             bv1
         ),
     )
+
+
+# ============================================================
+# WINDOW PLANE PROJECTION
+# ============================================================
+
+def prepare_window_mapping(window_mask, points, valid_geometry, K, K_inv, room=None):
+    """Recover a rectangular blind plane, retaining an outline fallback per window.
+
+    The mask supplies the window's orientation (including camera roll). Depth
+    supplies its plane; camera intrinsics project physical corners back into
+    the room. A frame agreement check prevents glass depth from moving blinds
+    away from the detected window.
+    """
+    mask_quad, quad_mode = window_quad_from_mask(window_mask)
+    detected_quad = mask_quad.copy()
+    frame_verified = False
+    if room is not None:
+        mask_quad, frame_verified = window_quad_from_frame(room, window_mask, mask_quad)
+    placement_mask = window_mask.copy()
+    if frame_verified:
+        # Recover missing boundary regions only with explicit occluder masks.
+        # Keep holes inside the original silhouette (unclassified foreground).
+        occluders_ready = all((SAM3_ROOT / name / "union.png").exists()
+                              for name in PROTECT_CLASSES)
+        if occluders_ready:
+            filled = np.zeros_like(window_mask, dtype=np.uint8)
+            contours, _ = cv2.findContours(window_mask.astype(np.uint8),
+                                          cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(filled, contours, -1, 1, cv2.FILLED)
+            holes = (filled > 0) & ~window_mask
+            filled[:] = 0
+            cv2.fillConvexPoly(filled, np.rint(mask_quad).astype(np.int32), 1)
+            placement_mask = (filled > 0) & ~holes
+    mapping = {
+        "outer_quad": mask_quad,
+        "placement_mask": placement_mask,
+        "blind_quad": build_blind_quad(mask_quad),
+        "fit_mask": np.zeros_like(window_mask),
+        "view_light": 1.0,
+        "metadata": {
+            "quad_mode": "image_frame_edges" if frame_verified else quad_mode,
+            "frame_verified": frame_verified,
+            "detected_mask_quad_px": detected_quad.astype(float).tolist(),
+            "mapping_mode": "image_frame" if frame_verified else "mask_quad_fallback",
+            "fallback_reason": None,
+            "mask_quad_px": mask_quad.astype(float).tolist(),
+            "plane_fit_source": None,
+            "plane_inliers": 0,
+            "plane_inlier_ratio": None,
+            "plane_normal": None,
+            "plane_d": None,
+            "plane_origin": None,
+            "u_axis": None,
+            "v_axis": None,
+            "view_cosine": None,
+            "window_width_m": None,
+            "window_height_m": None,
+            "metric_uv_extent": None,
+            "blind_metric_extent": None,
+        },
+    }
+    meta = mapping["metadata"]
+    try:
+        plane = fit_window_plane(placement_mask, points, valid_geometry)
+        mapping["fit_mask"] = plane["fit_mask"]
+        meta.update(plane_fit_source=plane["fit_source"],
+                    plane_inliers=plane["inlier_count"],
+                    plane_inlier_ratio=plane["inlier_ratio"])
+        if plane["inlier_ratio"] < MIN_PLANE_INLIER_RATIO:
+            raise RuntimeError("Window depth does not support a reliable plane.")
+        metrics = quad_plane_metrics(mask_quad, K_inv, plane)
+        if metrics is None:
+            raise RuntimeError("Window corners do not intersect the plane in front of the camera.")
+        tl, tr, br, bl = metrics["points_3d"]
+        u_axis = normalize((tr - tl) + (br - bl))
+        v_axis = normalize(np.cross(plane["normal"], u_axis))
+        if np.dot(v_axis, (bl - tl) + (br - tr)) < 0:
+            v_axis = -v_axis
+        u, v = points_to_uv(metrics["points_3d"], plane["origin"], u_axis, v_axis)
+        u0, u1 = float((u[0] + u[3]) / 2), float((u[1] + u[2]) / 2)
+        v0, v1 = float((v[0] + v[1]) / 2), float((v[2] + v[3]) / 2)
+        if u1 <= u0 or v1 <= v0:
+            raise RuntimeError("Invalid physical window dimensions.")
+        corners = (plane["origin"]
+                   + np.array([u0, u1, u1, u0])[:, None] * u_axis
+                   + np.array([v0, v0, v1, v1])[:, None] * v_axis)
+        if not np.isfinite(corners).all() or np.any(corners[:, 2] <= 0):
+            raise RuntimeError("Projected window lies behind the camera.")
+        projected = corners @ K.T
+        outer_quad = (projected[:, :2] / projected[:, 2:]).astype(np.float32)
+        shortest_edge = min(np.linalg.norm(mask_quad[(i + 1) % 4] - mask_quad[i])
+                            for i in range(4))
+        corner_error = float(np.max(np.linalg.norm(outer_quad - mask_quad, axis=1)))
+        meta["plane_corner_error_px"] = corner_error
+        if corner_error > max(2.0, shortest_edge * MAX_PLANE_CORNER_ERROR_RATIO):
+            raise RuntimeError("Depth plane disagrees with the detected window frame.")
+        # Visible frame edges are stronger placement evidence than monocular
+        # depth through glass. Depth must not tilt a verified sill or header.
+        if frame_verified:
+            outer_quad = mask_quad
+        blind_quad = build_blind_quad(outer_quad)
+        blind_metrics = quad_plane_metrics(blind_quad, K_inv, plane)
+        if blind_metrics is None:
+            raise RuntimeError("Blind mount does not intersect the window plane.")
+        bu, bv = points_to_uv(blind_metrics["points_3d"], plane["origin"], u_axis, v_axis)
+        view_cos = abs(float(np.dot(plane["normal"], normalize(-plane["origin"]))))
+        mapping.update(outer_quad=outer_quad, blind_quad=blind_quad,
+                       view_light=VIEW_ANGLE_LIGHT_MIN +
+                       (VIEW_ANGLE_LIGHT_MAX - VIEW_ANGLE_LIGHT_MIN) * np.clip(view_cos, 0, 1))
+        meta.update(
+            mapping_mode="image_frame_with_moge" if frame_verified else "moge_window_plane",
+            plane_normal=plane["normal"].tolist(), plane_d=plane["d"],
+            plane_origin=plane["origin"].tolist(), u_axis=u_axis.tolist(), v_axis=v_axis.tolist(),
+            view_cosine=view_cos, window_width_m=u1-u0, window_height_m=v1-v0,
+            metric_uv_extent=dict(u_min=u0, u_max=u1, v_min=v0, v_max=v1),
+            blind_metric_extent=dict(u_min=float(bu.min()), u_max=float(bu.max()),
+                                     v_min=float(bv.min()), v_max=float(bv.max()),
+                                     width=blind_metrics["width_m"], height=blind_metrics["height_m"]),
+        )
+    except (RuntimeError, np.linalg.LinAlgError) as error:
+        meta["fallback_reason"] = str(error)
+    return mapping
 
 
 # ============================================================
@@ -3178,20 +3348,9 @@ def warp_master_blind_to_quad(
     clip_mask,
 ):
     """
-    Warp the ONE canonical blind asset directly to the exact
-    perspective quad extracted from the final SAM3 physical-window
-    mask.
-
-    This is intentionally image-space precise:
-        - exact border angle from SAM3
-        - exact trapezoid/perspective
-        - no dependence on noisy glass depth for edge placement
-
-    MoGe still provides:
-        - 3D plane validation
-        - view angle
-        - physical measurements
-        - natural lighting context
+    Project the canonical blind asset using the recovered window-plane quad.
+    The caller falls back to the detected outline when depth is unreliable.
+    Mount margins, drop and shadows share the same projective coordinates.
     """
 
     room_h, room_w = room_shape[
@@ -3287,7 +3446,7 @@ def warp_master_blind_to_quad(
         np.float32
     ) / 255.0
 
-    # Clip to authoritative final SAM3 physical-window mask.
+    # Clip to the detected window or its independently verified frame opening.
     warped_alpha[
         ~clip_mask
     ] = 0.0
@@ -3308,97 +3467,12 @@ def warp_master_blind_to_quad(
     # --------------------------------------------------------
 
     if ADD_PLANE_SHADOW:
-        tl, tr, br, bl = blind_quad
-
-        left_v = (
-            bl
-            -
-            tl
-        )
-
-        right_v = (
-            br
-            -
-            tr
-        )
-
-        vertical_vector = (
-            left_v
-            +
-            right_v
-        ) * 0.5
-
-        vertical_length = float(
-            np.linalg.norm(
-                vertical_vector
-            )
-        )
-
-        if vertical_length > 1e-6:
-            vertical_direction = (
-                vertical_vector
-                /
-                vertical_length
-            )
-
-        else:
-            vertical_direction = np.array(
-                [
-                    0.0,
-                    1.0,
-                ],
-                dtype=np.float32,
-            )
-
-        offset_px = max(
-            1.0,
-            vertical_length
-            *
-            SHADOW_OFFSET_V_FRACTION,
-        )
-
-        dx = float(
-            vertical_direction[
-                0
-            ]
-            *
-            offset_px
-        )
-
-        dy = float(
-            vertical_direction[
-                1
-            ]
-            *
-            offset_px
-        )
-
-        shift_matrix = np.float32(
-            [
-                [
-                    1.0,
-                    0.0,
-                    dx,
-                ],
-                [
-                    0.0,
-                    1.0,
-                    dy,
-                ],
-            ]
-        )
-
-        shifted_alpha = cv2.warpAffine(
-            warped_alpha,
-            shift_matrix,
-            (
-                room_w,
-                room_h,
-            ),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
+        shift = np.eye(3, dtype=np.float64)
+        shift[1, 2] = (master["height"] - 1) * SHADOW_OFFSET_V_FRACTION
+        shifted_alpha = cv2.warpPerspective(
+            master["alpha"], H @ shift, (room_w, room_h),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        ).astype(np.float32) / 255.0
 
         shadow_alpha = np.maximum(
             shifted_alpha
@@ -3731,164 +3805,23 @@ for window in windows:
         ],
     )
 
-    # --------------------------------------------------------
-    # 1. Fit MoGe 3D window plane.
-    #
-    # MoGe is used for physical geometry and view angle.
-    # --------------------------------------------------------
-
-    plane = fit_window_plane(
-        window_mask,
-        points,
-        valid_geometry,
-    )
-
-    u_axis, v_axis = create_window_basis(
-        plane[
-            "normal"
-        ]
-    )
-
-    # --------------------------------------------------------
-    # 2. Get exact physical-window perspective from FINAL SAM3
-    #    union component.
-    #
-    # This is what fixes the "no proper angle" problem.
-    # --------------------------------------------------------
-
-    outer_quad, quad_mode = window_quad_from_mask(
-        window_mask
-    )
-
-    blind_quad = build_blind_quad(
-        outer_quad
-    )
-
-    # --------------------------------------------------------
-    # 3. Use MoGe plane + exact quad to calculate actual 3D
-    #    dimensions.
-    # --------------------------------------------------------
-
-    quad_metrics = quad_plane_metrics(
-        outer_quad,
-        K_inv,
-        plane,
-    )
-
-    # Also keep old robust metric extents for comparison/debug.
-    window_extents = estimate_window_extents(
-        window_mask,
-        K_inv,
-        plane,
-        u_axis,
-        v_axis,
-    )
-
-    blind_rect = build_blind_rect(
-        window_extents
-    )
-
-    u0, u1, v0, v1 = window_extents
-    bu0, bu1, bv0, bv1 = blind_rect
-
-    if quad_metrics is not None:
-        window_width_m = quad_metrics[
-            "width_m"
-        ]
-
-        window_height_m = quad_metrics[
-            "height_m"
-        ]
-
-    else:
-        window_width_m = (
-            u1
-            -
-            u0
-        )
-
-        window_height_m = (
-            v1
-            -
-            v0
-        )
-
-    blind_width_m = (
-        bu1
-        -
-        bu0
-    )
-
-    blind_height_m = (
-        bv1
-        -
-        bv0
-    )
-
-    # --------------------------------------------------------
-    # 4. MoGe view angle.
-    # --------------------------------------------------------
-
-    camera_to_window = normalize(
-        -
-        plane[
-            "origin"
-        ]
-    )
-
-    view_cos = abs(
-        float(
-            np.dot(
-                plane[
-                    "normal"
-                ],
-                camera_to_window,
-            )
-        )
-    )
-
-    view_light = (
-        VIEW_ANGLE_LIGHT_MIN
-        +
-        (
-            VIEW_ANGLE_LIGHT_MAX
-            -
-            VIEW_ANGLE_LIGHT_MIN
-        )
-        *
-        float(
-            np.clip(
-                view_cos,
-                0.0,
-                1.0,
-            )
-        )
-    )
-
-    # --------------------------------------------------------
-    # 5. Clip to the FINAL authoritative physical-window mask.
-    # --------------------------------------------------------
+    mapping = prepare_window_mapping(window_mask, points, valid_geometry, K, K_inv, room)
+    outer_quad = mapping["outer_quad"]
+    blind_quad = mapping["blind_quad"]
+    view_light = mapping["view_light"]
 
     clip_mask = erode_mask(
-        window_mask,
+        mapping["placement_mask"],
         WINDOW_CLIP_ERODE_PX,
     )
 
     if not np.any(
         clip_mask
     ):
-        clip_mask = window_mask.copy()
+        clip_mask = mapping["placement_mask"].copy()
 
-    # --------------------------------------------------------
-    # 6. Exact perspective mapping.
-    #
-    # NOTE:
-    # We deliberately use the SAM3 physical-window quad for final
-    # edge placement because depth on glass can be noisy.
-    #
-    # MoGe still supplies the actual 3D plane/view information.
-    # --------------------------------------------------------
-
+    # Project the master asset onto the recovered window plane. A homography
+    # is equivalent to inverse ray/plane sampling for this planar surface.
     mapped_bgr, mapped_alpha, mapped_shadow, homography = (
         warp_master_blind_to_quad(
             master=master,
@@ -4034,7 +3967,7 @@ for window in windows:
                 /
                 "02_moge_plane_fit_band.png"
             ),
-            plane[
+            mapping[
                 "fit_mask"
             ].astype(
                 np.uint8
@@ -4129,219 +4062,18 @@ for window in windows:
             ],
         )
 
-    print(
-        "Quad mode:",
-        quad_mode,
-    )
-
-    print(
-        "Outer quad:",
-        outer_quad.tolist(),
-    )
-
-    print(
-        "Blind quad:",
-        blind_quad.tolist(),
-    )
-
-    print(
-        "Plane source:",
-        plane[
-            "fit_source"
-        ],
-    )
-
-    print(
-        "Plane inliers:",
-        plane[
-            "inlier_count"
-        ],
-    )
-
-    print(
-        "MoGe plane normal:",
-        plane[
-            "normal"
-        ],
-    )
-
-    print(
-        "MoGe view cosine:",
-        f"{view_cos:.4f}",
-    )
-
-    print(
-        "Physical window:",
-        f"{window_width_m:.3f}",
-        "x",
-        f"{window_height_m:.3f}",
-        "m",
-    )
-
-    metadata_windows.append(
-        {
-            "window_index":
-                int(
-                    index
-                ),
-
-            "mask_source":
-                window[
-                    "source"
-                ],
-
-            "mask_source_mode":
-                window[
-                    "source_mode"
-                ],
-
-            "quad_mode":
-                quad_mode,
-
-            "outer_quad_px":
-                outer_quad.astype(
-                    float
-                ).tolist(),
-
-            "blind_quad_px":
-                blind_quad.astype(
-                    float
-                ).tolist(),
-
-            "homography":
-                homography.astype(
-                    float
-                ).tolist(),
-
-            "plane_fit_source":
-                plane[
-                    "fit_source"
-                ],
-
-            "plane_inliers":
-                int(
-                    plane[
-                        "inlier_count"
-                    ]
-                ),
-
-            "plane_normal":
-                [
-                    float(
-                        x
-                    )
-                    for x
-                    in plane[
-                        "normal"
-                    ].tolist()
-                ],
-
-            "plane_d":
-                float(
-                    plane[
-                        "d"
-                    ]
-                ),
-
-            "plane_origin":
-                [
-                    float(
-                        x
-                    )
-                    for x
-                    in plane[
-                        "origin"
-                    ].tolist()
-                ],
-
-            "u_axis":
-                [
-                    float(
-                        x
-                    )
-                    for x
-                    in u_axis.tolist()
-                ],
-
-            "v_axis":
-                [
-                    float(
-                        x
-                    )
-                    for x
-                    in v_axis.tolist()
-                ],
-
-            "view_cosine":
-                float(
-                    view_cos
-                ),
-
-            "window_width_m":
-                float(
-                    window_width_m
-                ),
-
-            "window_height_m":
-                float(
-                    window_height_m
-                ),
-
-            "metric_uv_extent": {
-                "u_min":
-                    float(
-                        u0
-                    ),
-
-                "u_max":
-                    float(
-                        u1
-                    ),
-
-                "v_min":
-                    float(
-                        v0
-                    ),
-
-                "v_max":
-                    float(
-                        v1
-                    ),
-            },
-
-            "blind_metric_extent": {
-                "u_min":
-                    float(
-                        bu0
-                    ),
-
-                "u_max":
-                    float(
-                        bu1
-                    ),
-
-                "v_min":
-                    float(
-                        bv0
-                    ),
-
-                "v_max":
-                    float(
-                        bv1
-                    ),
-
-                "width":
-                    float(
-                        blind_width_m
-                    ),
-
-                "height":
-                    float(
-                        blind_height_m
-                    ),
-            },
-        }
-    )
+    print("Mapping mode:", mapping["metadata"]["mapping_mode"])
+    if mapping["metadata"]["fallback_reason"]:
+        print("Depth fallback:", mapping["metadata"]["fallback_reason"])
+    metadata_windows.append({
+        "window_index": int(index),
+        "mask_source": window["source"],
+        "mask_source_mode": window["source_mode"],
+        **mapping["metadata"],
+        "outer_quad_px": outer_quad.astype(float).tolist(),
+        "blind_quad_px": blind_quad.astype(float).tolist(),
+        "homography": homography.astype(float).tolist(),
+    })
 
 
 # ============================================================
@@ -4372,7 +4104,7 @@ cv2.imwrite(
 
 metadata = {
     "version":
-        "window-blinds-stage2-v2-final-union-hybrid-quad-moge",
+        "window-blinds-stage2-v4-frame-validated-projection",
 
     "inputs": {
         "room":
@@ -4482,7 +4214,7 @@ print(
 )
 
 print(
-    "Exact SAM3 window quadrilateral controls perspective; MoGe controls 3D plane/view/metrics."
+    "Visible frame edges constrain placement; MoGe supplies supported window-plane geometry."
 )
 
 print()
